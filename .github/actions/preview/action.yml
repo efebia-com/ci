@@ -1,0 +1,151 @@
+name: Efebia Cloud PR preview
+description: Create, update or delete the preview of a pull request (a container service environment, or a frontend site) through the Efebia Cloud deploy hook and comment the URL. Authenticates with the GitHub OIDC token (no stored secret) or, as a discouraged fallback, a deploy key.
+
+inputs:
+    resource:
+        description: 'What the credential belongs to: service (default) or frontend'
+        required: false
+        default: service
+    binding-id:
+        description: Trust binding id of the service or frontend (OIDC; the binding must allow pull requests). The workflow needs permissions id-token write.
+        required: false
+        default: ''
+    audience:
+        description: Audience of the OIDC token (the server's deploy_oidc_audience)
+        required: false
+        default: efebia-cloud
+    deploy-key:
+        description: 'Not recommended: deploy key (dpk_...) for when OIDC is not possible; used only when binding-id is empty'
+        required: false
+        default: ''
+    image-tag:
+        description: Image tag pushed by your build (service; required unless the pull request is closed)
+        required: false
+    image-digest:
+        description: Image digest, sha256:... (service; required unless the pull request is closed)
+        required: false
+    directory:
+        description: Built site directory to publish (frontend); needs zip and jq on the runner
+        required: false
+        default: dist
+    git-sha:
+        description: Label of the release (frontend)
+        required: false
+        default: ${{ github.sha }}
+    only-url:
+        description: 'frontend: only print the URL this pull request will get (no side effect); run it before your build if the build needs the URL'
+        required: false
+        default: 'false'
+    github-token:
+        description: Token used only to comment on the pull request (the workflow GITHUB_TOKEN)
+        required: false
+        default: ''
+
+outputs:
+    url:
+        description: Preview URL (empty after delete)
+        value: ${{ steps.call.outputs.url }}
+    release-id:
+        description: Id of the staged release (frontend)
+        value: ${{ steps.call.outputs.release-id }}
+
+runs:
+    using: composite
+    steps:
+        - id: call
+          shell: bash
+          env:
+              RESOURCE: ${{ inputs.resource }}
+              API_URL: https://console.efebiacloud.com
+              BINDING_ID: ${{ inputs.binding-id }}
+              AUDIENCE: ${{ inputs.audience }}
+              DEPLOY_KEY: ${{ inputs.deploy-key }}
+              IMAGE_TAG: ${{ inputs.image-tag }}
+              IMAGE_DIGEST: ${{ inputs.image-digest }}
+              DIST_DIR: ${{ inputs.directory }}
+              GIT_SHA: ${{ inputs.git-sha }}
+              ONLY_URL: ${{ inputs.only-url }}
+              PR_NUMBER: ${{ github.event.pull_request.number }}
+              PR_ACTION: ${{ github.event.action }}
+              PR_FORK: ${{ github.event.pull_request.head.repo.fork }}
+          run: |
+              set -euo pipefail
+              if [ "$PR_FORK" = "true" ]; then
+                echo "Fork pull requests do not get previews."
+                exit 0
+              fi
+              if [ -n "$BINDING_ID" ]; then
+                if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+                  echo "::error::No OIDC token available: add 'permissions: id-token: write' to the job."
+                  exit 1
+                fi
+                TOKEN=$(curl --fail --silent --show-error \
+                  -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+                  "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUDIENCE" | jq -r .value)
+                echo "::add-mask::$TOKEN"
+                HEADERS=$(printf 'header = "Authorization: Bearer %s"\nheader = "x-efebia-binding: %s"\n' "$TOKEN" "$BINDING_ID")
+              elif [ -n "$DEPLOY_KEY" ]; then
+                echo "::warning::Deploy keys are not recommended: use binding-id (OIDC) when you can."
+                HEADERS=$(printf 'header = "Authorization: Bearer %s"\n' "$DEPLOY_KEY")
+              else
+                echo "::error::Set binding-id (OIDC) or deploy-key."
+                exit 1
+              fi
+              api() {
+                # the credential goes through a curl config on stdin, never argv
+                printf '%s\n' "$HEADERS" |
+                  curl --fail-with-body --silent --show-error -K - \
+                    -H 'content-type: application/json' "$@"
+              }
+              if [ "$RESOURCE" = frontend ]; then
+                FE="$API_URL/v1/deploy-hook/frontend"
+                if [ "$ONLY_URL" = true ]; then
+                  echo "url=$(api "$FE/preview/$PR_NUMBER/url" | jq -r .url)" >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+                if [ "$PR_ACTION" = "closed" ]; then
+                  api -X DELETE "$FE/preview/$PR_NUMBER"
+                  echo "url=" >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+                rm -f "$RUNNER_TEMP/release.zip"
+                (cd "$DIST_DIR" && zip -qr "$RUNNER_TEMP/release.zip" .)
+                size=$(wc -c < "$RUNNER_TEMP/release.zip" | tr -d ' ')
+                body=$(jq -nc --argjson size "$size" --arg sha "$GIT_SHA" --arg label "pr-$PR_NUMBER" '{sizeBytes: $size, gitSha: $sha, label: $label}')
+                release=$(api -X POST -d "$body" "$FE/release")
+                release_id=$(jq -r .release.id <<<"$release")
+                # the presigned URL is a secret: curl config on stdin, never argv
+                jq -r '"url = \"" + .upload.url + "\"", (.upload.headers | to_entries[] | "header = \"" + .key + ": " + .value + "\"")' <<<"$release" |
+                  curl --fail --silent --show-error -K - -X PUT -T "$RUNNER_TEMP/release.zip"
+                # staged, never activated (the server also forces it for pull request tokens)
+                api -X POST -d '{"activate":false}' "$FE/release/$release_id/finalize" > /dev/null
+                ready=false
+                for _ in $(seq 1 60); do
+                  status=$(api "$FE/release/$release_id" | jq -r .release.status)
+                  if [ "$status" = ready ]; then ready=true; break; fi
+                  if [ "$status" = failed ]; then echo "::error::The release failed to publish."; exit 1; fi
+                  sleep 5
+                done
+                if [ "$ready" != true ]; then echo "::error::Timed out waiting for the release."; exit 1; fi
+                reply=$(api -X PUT -d "$(jq -nc --arg id "$release_id" '{releaseId: $id}')" "$FE/preview/$PR_NUMBER")
+                echo "release-id=$release_id" >> "$GITHUB_OUTPUT"
+                echo "url=$(jq -r .url <<<"$reply")" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              if [ "$PR_ACTION" = "closed" ]; then
+                api -X DELETE "$API_URL/v1/deploy-hook/preview/$PR_NUMBER"
+                echo "url=" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              body=$(jq -nc --arg tag "$IMAGE_TAG" --arg digest "$IMAGE_DIGEST" '{tag: $tag, imageDigest: $digest}')
+              reply=$(api -X PUT -d "$body" "$API_URL/v1/deploy-hook/preview/$PR_NUMBER")
+              echo "url=$(jq -r .url <<<"$reply")" >> "$GITHUB_OUTPUT"
+        - if: ${{ inputs.github-token != '' && github.event.action != 'closed' && inputs.only-url != 'true' && steps.call.outputs.url != '' }}
+          shell: bash
+          env:
+              GH_TOKEN: ${{ inputs.github-token }}
+              PR_URL: ${{ github.event.pull_request.html_url }}
+              PREVIEW_URL: ${{ steps.call.outputs.url }}
+          run: |
+              gh pr comment "$PR_URL" --edit-last --create-if-none --body "Preview: $PREVIEW_URL" ||
+                gh pr comment "$PR_URL" --body "Preview: $PREVIEW_URL"

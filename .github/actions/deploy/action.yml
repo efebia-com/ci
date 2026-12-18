@@ -1,0 +1,122 @@
+name: Efebia Cloud deploy
+description: Deploy an image (tag and digest) of one service or cron job, or publish a built site of one frontend, through the Efebia Cloud deploy hook, authenticated with the GitHub OIDC token (no stored secret) or, as a discouraged fallback, a deploy key.
+
+inputs:
+    resource:
+        description: 'What the credential belongs to: service (default), cron-job or frontend'
+        required: false
+        default: service
+    binding-id:
+        description: Trust binding id of the service (OIDC). The workflow needs permissions id-token write.
+        required: false
+        default: ''
+    audience:
+        description: Audience of the OIDC token (the server's deploy_oidc_audience)
+        required: false
+        default: efebia-cloud
+    deploy-key:
+        description: 'Not recommended: deploy key (dpk_...) for when OIDC is not possible; used only when binding-id is empty'
+        required: false
+        default: ''
+    image-tag:
+        description: Image tag pushed by your build (service and cron-job)
+        required: false
+        default: ''
+    image-digest:
+        description: Image digest, sha256:... (service and cron-job)
+        required: false
+        default: ''
+    directory:
+        description: Built site directory to publish (frontend); needs zip and jq on the runner
+        required: false
+        default: dist
+    git-sha:
+        description: Label of the release (frontend)
+        required: false
+        default: ${{ github.sha }}
+
+outputs:
+    deployment-id:
+        description: Id of the deployment
+        value: ${{ steps.call.outputs.deployment-id }}
+    replayed:
+        description: 'true when this tag and digest was already deployed (nothing was applied)'
+        value: ${{ steps.call.outputs.replayed }}
+    release-id:
+        description: Id of the published release (frontend)
+        value: ${{ steps.call.outputs.release-id }}
+
+runs:
+    using: composite
+    steps:
+        - id: call
+          shell: bash
+          env:
+              API_URL: https://console.efebiacloud.com
+              RESOURCE: ${{ inputs.resource }}
+              BINDING_ID: ${{ inputs.binding-id }}
+              AUDIENCE: ${{ inputs.audience }}
+              DEPLOY_KEY: ${{ inputs.deploy-key }}
+              IMAGE_TAG: ${{ inputs.image-tag }}
+              IMAGE_DIGEST: ${{ inputs.image-digest }}
+              DIST_DIR: ${{ inputs.directory }}
+              GIT_SHA: ${{ inputs.git-sha }}
+          run: |
+              set -euo pipefail
+              if [ -n "$BINDING_ID" ]; then
+                if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+                  echo "::error::No OIDC token available: add 'permissions: id-token: write' to the job."
+                  exit 1
+                fi
+                TOKEN=$(curl --fail --silent --show-error \
+                  -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+                  "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUDIENCE" | jq -r .value)
+                echo "::add-mask::$TOKEN"
+                HEADERS=$(printf 'header = "Authorization: Bearer %s"\nheader = "x-efebia-binding: %s"\n' "$TOKEN" "$BINDING_ID")
+              elif [ -n "$DEPLOY_KEY" ]; then
+                echo "::warning::Deploy keys are not recommended: use binding-id (OIDC) when you can."
+                HEADERS=$(printf 'header = "Authorization: Bearer %s"\n' "$DEPLOY_KEY")
+              else
+                echo "::error::Set binding-id (OIDC) or deploy-key."
+                exit 1
+              fi
+              case "$RESOURCE" in
+                service) HOOK_PATH=/v1/deploy-hook ;;
+                cron-job) HOOK_PATH=/v1/deploy-hook/cron-job ;;
+                frontend) HOOK_PATH=/v1/deploy-hook/frontend/release ;;
+                *) echo "::error::resource must be service, cron-job or frontend."; exit 1 ;;
+              esac
+              api() {
+                # the credential goes through a curl config on stdin, never argv
+                printf '%s\n' "$HEADERS" |
+                  curl --fail-with-body --silent --show-error -K - -H 'content-type: application/json' "$@"
+              }
+              if [ "$RESOURCE" = frontend ]; then
+                rm -f "$RUNNER_TEMP/release.zip"
+                (cd "$DIST_DIR" && zip -qr "$RUNNER_TEMP/release.zip" .)
+                size=$(wc -c < "$RUNNER_TEMP/release.zip" | tr -d ' ')
+                release=$(api -X POST -d "$(jq -nc --argjson size "$size" --arg sha "$GIT_SHA" '{sizeBytes: $size, gitSha: $sha}')" "$API_URL$HOOK_PATH")
+                release_id=$(jq -r .release.id <<<"$release")
+                # the presigned URL is a secret: curl config on stdin, never argv
+                jq -r '"url = \"" + .upload.url + "\"", (.upload.headers | to_entries[] | "header = \"" + .key + ": " + .value + "\"")' <<<"$release" |
+                  curl --fail --silent --show-error -K - -X PUT -T "$RUNNER_TEMP/release.zip"
+                api -X POST -d '{"activate":true}' "$API_URL$HOOK_PATH/$release_id/finalize" > /dev/null
+                for _ in $(seq 1 60); do
+                  status=$(api "$API_URL$HOOK_PATH/$release_id" | jq -r .release.status)
+                  if [ "$status" = ready ]; then
+                    echo "release-id=$release_id" >> "$GITHUB_OUTPUT"
+                    exit 0
+                  fi
+                  if [ "$status" = failed ]; then echo "::error::The release failed to publish."; exit 1; fi
+                  sleep 5
+                done
+                echo "::error::Timed out waiting for the release."
+                exit 1
+              fi
+              body=$(jq -nc --arg tag "$IMAGE_TAG" --arg digest "$IMAGE_DIGEST" '{tag: $tag, imageDigest: $digest}')
+              # the credential goes through a curl config on stdin, never argv
+              reply=$(printf '%s\n' "$HEADERS" |
+                curl --fail-with-body --silent --show-error -K - -X POST \
+                  -H 'content-type: application/json' -d "$body" "$API_URL$HOOK_PATH")
+              echo "deployment-id=$(jq -r .deploymentId <<<"$reply")" >> "$GITHUB_OUTPUT"
+              echo "replayed=$(jq -r .replayed <<<"$reply")" >> "$GITHUB_OUTPUT"
