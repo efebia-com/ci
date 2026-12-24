@@ -34,6 +34,14 @@ inputs:
         description: Label of the release (frontend)
         required: false
         default: ${{ github.sha }}
+    wait:
+        description: "'true': wait for the turn of this deployment when another one is running, then until its rollout ends, and fail unless it succeeded. By default the step ends when the rollout starts. Not for cron-job (nothing rolls out) and frontend (always waits)."
+        required: false
+        default: 'false'
+    wait-timeout-seconds:
+        description: With wait, how long to wait before failing, for the turn and the rollout together. After a long turn the step can fail while the rollout still succeeds. Efebia Cloud itself gives up after 10 minutes, or after 30 at most while a sequential rollout still progresses. The job's timeout-minutes must be longer.
+        required: false
+        default: '1860'
 
 outputs:
     deployment-id:
@@ -61,25 +69,40 @@ runs:
               IMAGE_DIGEST: ${{ inputs.image-digest }}
               DIST_DIR: ${{ inputs.directory }}
               GIT_SHA: ${{ inputs.git-sha }}
+              WAIT: ${{ inputs.wait }}
+              WAIT_TIMEOUT: ${{ inputs.wait-timeout-seconds }}
           run: |
               set -euo pipefail
-              if [ -n "$BINDING_ID" ]; then
-                if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
-                  echo "::error::No OIDC token available: add 'permissions: id-token: write' to the job."
-                  exit 1
-                fi
-                TOKEN=$(curl --fail --silent --show-error \
-                  -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-                  "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUDIENCE" | jq -r .value)
-                echo "::add-mask::$TOKEN"
-                HEADERS=$(printf 'header = "Authorization: Bearer %s"\nheader = "x-efebia-binding: %s"\n' "$TOKEN" "$BINDING_ID")
-              elif [ -n "$DEPLOY_KEY" ]; then
-                echo "::warning::Deploy keys are not recommended: use binding-id (OIDC) when you can."
-                HEADERS=$(printf 'header = "Authorization: Bearer %s"\n' "$DEPLOY_KEY")
-              else
-                echo "::error::Set binding-id (OIDC) or deploy-key."
+              case "$WAIT" in true | false) ;; *) echo "::error::wait must be true or false."; exit 1 ;; esac
+              [[ "$WAIT_TIMEOUT" =~ ^[0-9]{1,5}$ ]] || { echo "::error::wait-timeout-seconds must be a number."; exit 1; }
+              WAIT_TIMEOUT=$((10#$WAIT_TIMEOUT)) # bash reads a leading zero as octal
+              if [ -n "$BINDING_ID" ] && [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+                echo "::error::No OIDC token available: add 'permissions: id-token: write' to the job."
                 exit 1
               fi
+              authenticate() {
+                if [ -n "$BINDING_ID" ]; then
+                  TOKEN=$(curl --fail --silent --show-error \
+                    -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+                    "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUDIENCE" | jq -r .value) || return 1
+                  echo "::add-mask::$TOKEN"
+                  HEADERS=$(printf 'header = "Authorization: Bearer %s"\nheader = "x-efebia-binding: %s"\n' "$TOKEN" "$BINDING_ID")
+                elif [ -n "$DEPLOY_KEY" ]; then
+                  HEADERS=$(printf 'header = "Authorization: Bearer %s"\n' "$DEPLOY_KEY")
+                else
+                  echo "::error::Set binding-id (OIDC) or deploy-key."
+                  return 1
+                fi
+                AUTHENTICATED_AT=$SECONDS
+              }
+              renew() {
+                # an OIDC token lives a few minutes, less than a slow rollout
+                if [ $((SECONDS - AUTHENTICATED_AT)) -ge "${EFEBIA_RENEW_SECONDS:-180}" ]; then authenticate || true; fi
+              }
+              if [ -z "$BINDING_ID" ] && [ -n "$DEPLOY_KEY" ]; then
+                echo "::warning::Deploy keys are not recommended: use binding-id (OIDC) when you can."
+              fi
+              authenticate
               case "$RESOURCE" in
                 service) HOOK_PATH=/v1/deploy-hook ;;
                 cron-job) HOOK_PATH=/v1/deploy-hook/cron-job ;;
@@ -114,9 +137,46 @@ runs:
                 exit 1
               fi
               body=$(jq -nc --arg tag "$IMAGE_TAG" --arg digest "$IMAGE_DIGEST" '{tag: $tag, imageDigest: $digest}')
-              # the credential goes through a curl config on stdin, never argv
-              reply=$(printf '%s\n' "$HEADERS" |
-                curl --fail-with-body --silent --show-error -K - -X POST \
-                  -H 'content-type: application/json' -d "$body" "$API_URL$HOOK_PATH")
+              deadline=$((SECONDS + WAIT_TIMEOUT))
+              until reply=$(api --max-time 120 -X POST -d "$body" "$API_URL$HOOK_PATH"); do
+                # 409: another deployment of this service or of its workload group is running, and nothing was started
+                refusal=$(jq -r '.message? // .code? // empty' <<<"$reply" 2>/dev/null || true)
+                if [ -z "$refusal" ]; then
+                  echo "::error::No valid answer: the deployment may have started. Look at the service's Deployments tab."
+                  exit 1
+                fi
+                if [ "$WAIT" = false ] || [ "$refusal" != DEPLOYMENT.IN_PROGRESS ] || [ "$SECONDS" -ge "$deadline" ]; then
+                  echo "::error::The deployment was not started: $refusal."
+                  exit 1
+                fi
+                echo "Another deployment is running, waiting for it to end."
+                sleep "${EFEBIA_POLL_SECONDS:-30}" # every request is audited
+                renew
+              done
               echo "deployment-id=$(jq -r .deploymentId <<<"$reply")" >> "$GITHUB_OUTPUT"
               echo "replayed=$(jq -r .replayed <<<"$reply")" >> "$GITHUB_OUTPUT"
+              if [ "$WAIT" = false ] || [ "$RESOURCE" != service ]; then exit 0; fi
+
+              # Red unless the rollout is known to have succeeded: a failure, a deployment this credential did not start
+              # and the end of the wait all fail the step. An answer that is not one (a network error, a 5xx while the
+              # API itself rolls out) is asked again.
+              deployment_id=$(jq -r .deploymentId <<<"$reply")
+              echo "Waiting for deployment $deployment_id"
+              while [ "$SECONDS" -lt "$deadline" ]; do
+                renew
+                answer=$(api --max-time 20 "$API_URL$HOOK_PATH/deployment/$deployment_id" 2>/dev/null) || true
+                case "$(jq -r '.status? // .message? // empty' <<<"$answer" 2>/dev/null || true)" in
+                  success) echo "Deployment $deployment_id succeeded."; exit 0 ;;
+                  fail)
+                    echo "::error::Deployment $deployment_id failed. The reason is in the service's Deployments tab, and so is a late success if the cluster still completes the rollout."
+                    exit 1
+                    ;;
+                  DEPLOYMENT.NOT_FOUND)
+                    echo "::error::Deployment $deployment_id was not started by this workflow's credential, so its outcome cannot be read. Look at the service's Deployments tab."
+                    exit 1
+                    ;;
+                esac
+                sleep "${EFEBIA_POLL_SECONDS:-10}"
+              done
+              echo "::error::Deployment $deployment_id did not end within $WAIT_TIMEOUT seconds. Look at the service's Deployments tab."
+              exit 1
